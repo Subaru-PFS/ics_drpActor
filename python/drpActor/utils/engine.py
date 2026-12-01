@@ -353,6 +353,9 @@ class DrpEngine:
         """
         Register a new PFS configuration file for a visit.
 
+        The exposure files already known for the visit are kept. A visit already processed without being ingested is
+        processed again with its pfsConfig.
+
         Parameters
         ----------
         pfsConfigFile : object
@@ -361,7 +364,16 @@ class DrpEngine:
         self.logger.info(f'New pfsConfig available: {pfsConfigFile.filepath}')
         pfsConfigFile.initialize(self.pfsConfigButler)
 
-        self.pfsVisits[pfsConfigFile.visit] = PfsVisit(pfsConfigFile.visit, pfsConfigFile=pfsConfigFile)
+        pfsVisit = self.pfsVisits.get(pfsConfigFile.visit)
+
+        if pfsVisit is None:
+            self.pfsVisits[pfsConfigFile.visit] = PfsVisit(pfsConfigFile.visit, pfsConfigFile=pfsConfigFile)
+            return
+
+        pfsVisit.pfsConfigFile = pfsConfigFile
+
+        if pfsVisit.wasProcessed and not pfsVisit.isIngested:
+            self.processPfsVisit(pfsVisit)
 
     def newExposure(self, exposureFile):
         """
@@ -654,6 +666,8 @@ class DrpEngine:
         """
         Register and ingest the files of one visit.
 
+        The files given make up the whole visit: they replace whatever was registered for it.
+
         Parameters
         ----------
         pfsConfigFile : PfsConfigFile
@@ -663,7 +677,8 @@ class DrpEngine:
         cmd : actorcore.Command, optional
             Command receiving the ingest status, the actor's bcast if None.
         """
-        self.newPfsConfig(pfsConfigFile)
+        pfsConfigFile.initialize(self.pfsConfigButler)
+        self.pfsVisits[pfsConfigFile.visit] = PfsVisit(pfsConfigFile.visit, pfsConfigFile=pfsConfigFile)
 
         for exposureFile in exposureFiles:
             self.newExposure(exposureFile)
