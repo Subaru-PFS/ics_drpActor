@@ -38,6 +38,10 @@ class DrpCmd(object):
             ('dotRoach', '@phase2', self.dotRoachPhase2),
             ('dotRoach', '@phase3', self.dotRoachPhase3),
 
+            ('startFastRoach', '', self.startFastRoach),
+            ('fastRoachFlux', '<visit>', self.fastRoachFlux),
+            ('stopFastRoach', '', self.stopFastRoach),
+
         ]
 
         # Define typed command arguments for the above commands.
@@ -211,6 +215,22 @@ class DrpCmd(object):
         """ Data is actually processed on the fly, just basically generate status. """
         self.engine.dotRoach.phase3()
         cmd.finish()
+
+    def startFastRoach(self, cmd):
+        """Stop reducing until stopFastRoach, and build the fastRoach calibration in the background."""
+        self.engine.doAutoReduce = False
+        cmd.finish('text="fastRoach: auto-reduce off, calibration queued"')
+        self.engine.fastRoachThread.putMsg(self.engine.startFastRoach, cmd=self.actor.bcast)
+
+    def fastRoachFlux(self, cmd):
+        """Write the attenuation of every cobra in a trace to dot_roach_flux, once the calibration is built."""
+        visit = int(cmd.cmd.keywords['visit'].values[0])
+        self.engine.fastRoachThread.putMsg(self.engine.fastRoachFlux, visit=visit, cmd=cmd)
+
+    def stopFastRoach(self, cmd):
+        """Reduce again what is ingested from now on."""
+        self.engine.doAutoReduce = True
+        cmd.finish('text="fastRoach: auto-reduce on"')
 
     def stopDotRoach(self, cmd):
         """ Stop dot loop. """

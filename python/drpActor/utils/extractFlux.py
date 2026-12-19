@@ -4,6 +4,7 @@ import time
 import numpy as np
 import pandas as pd
 from lsst.ip.isr import AssembleCcdTask
+from pfs.datamodel import Identity
 
 config = AssembleCcdTask.ConfigClass()
 config.doTrim = True
@@ -62,3 +63,89 @@ def getWindowedFluxes(exp, dataId, fiberTrace, detectorMap, darkVariance=30, **k
     totalTime = round(time.time() - start, 1)
     logging.info(f'{dataId} flux extracted in {totalTime}s')
     return df
+
+
+def applyQuickISR(exp, darkVariance=30):
+    """Subtract each amplifier's overscan median and assemble the CCD.
+
+    Parameters
+    ----------
+    exp : `lsst.afw.image.Exposure`
+        Raw float exposure.
+    darkVariance : `float`, optional
+        Variance floor added to the image taken as variance.
+
+    Returns
+    -------
+    exp : `lsst.afw.image.Exposure`
+        Assembled exposure, its variance the image plus ``darkVariance``.
+    """
+    for amp in exp.getDetector():
+        exp[amp.getRawBBox()].image.array -= np.nanmedian(exp[amp.getRawHorizontalOverscanBBox()].image.array)
+
+    exp = assembleTask.assembleCcd(exp)
+    exp.variance = exp.image
+    exp.variance.array += darkVariance
+    return exp
+
+
+def extractSpectraFromExp(exp, dataId, fiberTrace, detectorMap, darkVariance=30):
+    """Extract the spectra of a full-frame raw exposure, after a quick ISR.
+
+    Parameters
+    ----------
+    exp : `lsst.afw.image.Exposure`
+        Raw float exposure.
+    dataId : `dict`
+        visit, arm and spectrograph of the exposure; any other key is ignored.
+    fiberTrace : `pfs.drp.stella.FiberTraceSet`
+        Traces to extract.
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Detector map of the traces.
+    darkVariance : `float`, optional
+        Variance floor added after the ISR.
+
+    Returns
+    -------
+    spectra : `pfs.datamodel.PfsArm`
+        Extracted spectra, NaN where masked.
+    """
+    start = time.time()
+    identity = Identity(visit=dataId['visit'], arm=dataId['arm'], spectrograph=dataId['spectrograph'])
+
+    exp = applyQuickISR(exp, darkVariance=darkVariance)
+    spectra = extractSpectra.run(exp.maskedImage, fiberTrace, detectorMap).spectra.toPfsArm(identity)
+    spectra.flux[spectra.mask != 0] = np.nan
+
+    logging.info(f'{identity} spectra extracted in {round(time.time() - start, 1)}s')
+    return spectra
+
+
+def getFluxRatio(exp, dataId, fiberTrace, detectorMap, refFlux, darkVariance=30):
+    """Flux of each fibre of a full-frame raw exposure, and its ratio to a reference.
+
+    Parameters
+    ----------
+    exp : `lsst.afw.image.Exposure`
+        Raw float exposure.
+    dataId : `dict`
+        visit, arm and spectrograph of the exposure.
+    fiberTrace : `pfs.drp.stella.FiberTraceSet`
+        Traces to extract.
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Detector map of the traces.
+    refFlux : `numpy.ndarray`
+        Reference flux, shape (nFibers, nWavelength), in the fibre order of ``fiberTrace``.
+    darkVariance : `float`, optional
+        Variance floor added after the ISR.
+
+    Returns
+    -------
+    df : `pandas.DataFrame`
+        fiberId; flux, the median extracted flux; ratio, the median over wavelength of
+        the flux divided by ``refFlux``.
+    """
+    spectra = extractSpectraFromExp(exp, dataId, fiberTrace, detectorMap, darkVariance=darkVariance)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.nanmedian(spectra.flux / refFlux, axis=1)
+    return pd.DataFrame(dict(fiberId=spectra.fiberId, flux=np.nanmedian(spectra.flux, axis=1), ratio=ratio))

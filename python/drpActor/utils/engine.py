@@ -5,8 +5,10 @@ from importlib import reload
 import time
 
 import drpActor.utils.dotRoach as dotRoach
+import drpActor.utils.fastRoach as fastRoach
 
 reload(dotRoach)
+reload(fastRoach)
 
 from lsst.daf.butler import Butler
 import drpActor.utils.catchUp as catchUp
@@ -150,6 +152,7 @@ class DrpEngine:
         self.pfsVisits = {}  # visitId -> list of exposure ids
         self.rawButler = None  # butler for raw/ingest operations
         self.dotRoach = None
+        self.fastRoach = None
         self.configOverride = None  # no config override yet.
         self.reductionQueued = set()  # visits queued on the reduction thread, or being reduced.
 
@@ -168,6 +171,8 @@ class DrpEngine:
         # ingest and reduction each run in their own thread, in the order they are queued.
         self.ingestThread = Worker(actor, 'ingest')
         self.reduceThread = Worker(actor, 'reduce')
+        # fastRoach calibration and extractions, in the order they are queued.
+        self.fastRoachThread = Worker(actor, 'fastRoach')
         self.condaEnv = os.environ.get("CONDA_DEFAULT_ENV")
 
     @property
@@ -301,6 +306,7 @@ class DrpEngine:
         """Stop the ingest and reduction threads once their queued work is done."""
         self.ingestThread.exit()
         self.reduceThread.exit()
+        self.fastRoachThread.exit()
 
     def isReplay(self, event):
         """Whether a keyword event comes within replayWindow of a connection to the hub, logging it if so."""
@@ -916,6 +922,52 @@ class DrpEngine:
         self.doAutoReduce = False
         # instantiating DotRoach object.
         self.dotRoach = dotRoach.DotRoach(self, dataRoot, maskFile, cams, keepMoving=keepMoving)
+
+    def startFastRoach(self, cmd):
+        """Build the fastRoach calibration from the latest full-home trace, unless it is already built.
+
+        Parameters
+        ----------
+        cmd : `Command`
+            Where the lookup and the build are reported; the actor's bcast.
+        """
+        current = self.fastRoach
+        try:
+            candidates = fastRoach.referenceVisits()
+            if current is not None and current.calibrations and candidates[:1] == [current.referenceVisit]:
+                cmd.inform(f'text="fastRoach: calibration from visit {current.referenceVisit} kept"')
+                return
+            self.fastRoach = fastRoach.FastRoach(self, candidates)
+            if not candidates:
+                raise RuntimeError('no full-home trace found')
+            cmd.inform(f'text="fastRoach: building the calibration from the first usable full-home trace of '
+                       f'{",".join(map(str, candidates))}"')
+            self.fastRoach.build(cmd)
+        except Exception as e:
+            if self.fastRoach is current:
+                self.fastRoach = fastRoach.FastRoach(self, [])
+            self.fastRoach.error = str(e)
+            cmd.warn(f'text="fastRoach: no calibration: {self.fastRoach.error}"')
+
+    def fastRoachFlux(self, visit, cmd):
+        """Write the attenuation of every cobra in a trace to dot_roach_flux, see `FastRoach.attenuation`.
+
+        Parameters
+        ----------
+        visit : `int`
+            Trace visit.
+        cmd : `Command`
+            Finished once the rows are written.
+        """
+        if self.fastRoach is None:
+            cmd.fail('text="fastRoach: no calibration; run startFastRoach first"')
+            return
+        if not self.fastRoach.calibrations:
+            cmd.fail(f'text="fastRoach: no calibration: {self.fastRoach.error}"')
+            return
+
+        self.fastRoach.attenuation(visit, cmd)
+        cmd.finish()
 
     def stopDotRoach(self, cmd):
         """Stopping dotRoach loop"""
